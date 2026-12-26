@@ -49,6 +49,14 @@ pip install -r requirements.txt
 
    It logs what it saw for each player and what it did (or didn't do).
 
+## Exempting playlists
+
+To let some playlists or cards play all night, add their card IDs to
+`exempt_card_ids` in `config.ini` (comma-separated). To find an ID, play the
+playlist during night hours and look for `(card ...)` in the script's output.
+The exemption applies on every player. It only stops this script from setting
+a timer; a timer that's already running is left running.
+
 ## Running it on a schedule
 
 Add a cron entry (`crontab -e`) to run it every 5 minutes:

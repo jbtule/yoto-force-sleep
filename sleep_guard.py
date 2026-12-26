@@ -42,9 +42,13 @@ def load_config() -> dict:
     if not client_id:
         sys.exit("Set client_id in config.ini first.")
     device_ids = [d.strip() for d in section.get("device_ids", "").split(",") if d.strip()]
+    exempt_card_ids = {
+        c.strip() for c in section.get("exempt_card_ids", "").split(",") if c.strip()
+    }
     return {
         "client_id": client_id,
         "device_ids": device_ids,
+        "exempt_card_ids": exempt_card_ids,
         "sleep_minutes": section.getint("sleep_minutes", fallback=30),
         "settle_seconds": section.getfloat("settle_seconds", fallback=4.0),
     }
@@ -68,9 +72,70 @@ def save_refresh_token(refresh_token: str) -> None:
     TOKEN_PATH.chmod(0o600)
 
 
+async def check_player(client: YotoClient, device_id: str, config: dict) -> None:
+    """Check one player and set its sleep timer if needed."""
+    player = client.players[device_id]
+    name = player.name
+
+    if not player.is_online:
+        log(f"{name}: offline, skipping")
+        return
+
+    day_mode = player.status.day_mode
+    if day_mode is None:
+        log(f"{name}: day/night mode unknown yet, skipping")
+        return
+    if day_mode != DayMode.NIGHT:
+        log(f"{name}: currently in day mode, skipping")
+        return
+
+    # While a card is loading the player can briefly report "playing" with no
+    # card ID. Give it a moment, so an exempt card isn't mistaken for another.
+    if (
+        config["exempt_card_ids"]
+        and player.last_event.playback_status == PlaybackStatus.PLAYING
+        and player.last_event.card_id is None
+    ):
+        await asyncio.sleep(config["settle_seconds"])
+
+    playback_status = player.last_event.playback_status
+    if playback_status != PlaybackStatus.PLAYING:
+        log(f"{name}: not currently playing (status={playback_status}), skipping")
+        return
+
+    # Name what's playing so its card ID can be copied into exempt_card_ids.
+    event = player.last_event
+    title = event.chapter_title or event.track_title or "unknown title"
+    playing = f'playing "{title}" (card {event.card_id}) at night'
+
+    if event.card_id in config["exempt_card_ids"]:
+        log(f"{name}: {playing}, card is exempt — leaving sleep timer alone")
+        return
+
+    sleep_active = event.sleep_timer_active
+    if sleep_active is None:
+        log(f"{name}: {playing}, but sleep timer state unknown "
+            "(no reply in time) — skipping this run to be safe")
+        return
+    if sleep_active:
+        log(f"{name}: {playing}, sleep timer already active — nothing to do")
+        return
+
+    sleep_minutes = config["sleep_minutes"]
+    await client.set_sleep_timer(device_id, sleep_minutes * 60)
+    log(f"{name}: {playing} with no sleep timer — set it to {sleep_minutes} min")
+
+
 async def run(config: dict) -> int:
     async with YotoClient(client_id=config["client_id"]) as client:
         client.set_refresh_token(load_refresh_token())
+
+        # Auth0 rotates the refresh token on use, so the stored one is dead as
+        # soon as this returns. Save the new one before anything else can fail,
+        # or every later run is locked out until authorize.py is rerun.
+        token = await client.check_and_refresh_token()
+        save_refresh_token(token.refresh_token)
+
         await client.refresh()  # device list + per-player config/info
 
         target_ids = config["device_ids"] or list(client.players)
@@ -85,47 +150,16 @@ async def run(config: dict) -> int:
         await client.connect_events(target_ids)
         await asyncio.sleep(config["settle_seconds"])
 
+        failed = False
         for device_id in target_ids:
-            player = client.players[device_id]
-            name = player.name
+            # One player's failure must not stop the others being checked.
+            try:
+                await check_player(client, device_id, config)
+            except Exception as err:
+                failed = True
+                log(f"{client.players[device_id].name}: ERROR {type(err).__name__}: {err}")
 
-            if not player.is_online:
-                log(f"{name}: offline, skipping")
-                continue
-
-            day_mode = player.status.day_mode
-            if day_mode is None:
-                log(f"{name}: day/night mode unknown yet, skipping")
-                continue
-            if day_mode != DayMode.NIGHT:
-                log(f"{name}: currently in day mode, skipping")
-                continue
-
-            playback_status = player.last_event.playback_status
-            if playback_status != PlaybackStatus.PLAYING:
-                log(f"{name}: not currently playing (status={playback_status}), skipping")
-                continue
-
-            sleep_active = player.last_event.sleep_timer_active
-            if sleep_active is None:
-                log(f"{name}: playing at night, but sleep timer state unknown "
-                    "(no reply in time) — skipping this run to be safe")
-                continue
-            if sleep_active:
-                log(f"{name}: playing at night, sleep timer already active — nothing to do")
-                continue
-
-            seconds = config["sleep_minutes"] * 60
-            await client.set_sleep_timer(device_id, seconds)
-            log(f"{name}: playing at night with no sleep timer — set it to {config['sleep_minutes']} min")
-
-        await client.disconnect_events()
-
-        # Auth0 rotates refresh tokens on use; persist whatever we ended up with.
-        if client.token and client.token.refresh_token:
-            save_refresh_token(client.token.refresh_token)
-
-    return 0
+    return 1 if failed else 0
 
 
 def main() -> int:
